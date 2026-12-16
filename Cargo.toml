@@ -1,0 +1,10 @@
+[package]
+name = "patcher"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.38.1"
+epaint = "0.38.1"
+rfd = "0.18.0"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
