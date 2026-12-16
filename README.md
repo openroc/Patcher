@@ -172,6 +172,11 @@ cargo test  --manifest-path patcher\Cargo.toml
 `vtest\gui-history-default.ps1`（历史记录）、`vtest\gui-history-edge.ps1`（历史边界：
 失败应用不入库、时间戳、库写不进去时应用照常）、`vtest\crosscheck.py`（与 `git apply --recount` 交叉比对）。
 
+> 扫描用例用的补丁夹具放在 `vtest\fixtures\`（纯文件，不依赖 git 仓库）。
+> 需要重新生成时跑 `vtest\make-fixtures.ps1`——它会在 `vtest\scratch\` 里建一个
+> 一次性 git 仓库，用真实的 `git diff` 产出 `only-*.patch` / `multi.patch` / `crlf.patch`，
+> 然后把仓库删掉。
+
 ### 尚未在本机实测的部分
 
 - **真实鼠标拖拽**：拖拽落点分流（`.patch`/`.diff` 扩展名 + 内容特征）只有代码审查，未做拖拽动作实测。
