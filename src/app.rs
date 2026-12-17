@@ -111,6 +111,14 @@ struct Pane {
 pub struct PatcherApp {
     src: Pane,
     patch: Pane,
+    /// The file the source text was loaded from.
+    ///
+    /// It is kept even when the text is edited afterwards: the path is what
+    /// tells two patch sections with the same file name apart, and the engine
+    /// needs it to warn about a section that belongs to a different file.
+    /// `src.path` alone would lose that information as soon as the user
+    /// types a single character.
+    src_origin: Option<PathBuf>,
     result: String,
     result_path: Option<PathBuf>,
 
@@ -150,6 +158,7 @@ impl PatcherApp {
         Self {
             src: Pane::default(),
             patch: Pane::default(),
+            src_origin: None,
             result: String::new(),
             result_path: None,
             sections: Vec::new(),
@@ -188,6 +197,7 @@ impl PatcherApp {
                     PANE_SRC => {
                         self.src.text = text;
                         self.src.path = Some(path.to_path_buf());
+                        self.src_origin = Some(path.to_path_buf());
                         self.focused_pane = PANE_SRC;
                         // The source file decides which section of the patch
                         // applies — no matter whether the source or the patch
@@ -249,9 +259,12 @@ impl PatcherApp {
     ///
     /// The path is what tells two patch sections with the same file name
     /// apart, so it is preferred over the plain file name whenever the
-    /// source came from disk.
+    /// source came from disk.  It survives an edit of the text: the source is
+    /// still the file it was loaded from, only its content has changed.
     fn src_path_str(&self) -> Option<String> {
-        self.src.path.as_ref().map(|p| p.display().to_string())
+        self.src_origin
+            .as_ref()
+            .map(|p| p.display().to_string())
     }
 
     /// The section of the patch that belongs to the source file.
@@ -341,10 +354,16 @@ impl PatcherApp {
             PANE_SRC => {
                 self.src.text = text;
                 self.src.path = None;
+                // A pasted text has no file behind it any more, so there is
+                // no path left to match a patch section against.
+                self.src_origin = None;
                 self.focused_pane = PANE_SRC;
                 // The source is no longer a known file, so the section chosen
-                // by hand stays in charge.
-                self.target_pinned = false;
+                // by hand stays in charge – a paste must not release it,
+                // otherwise the choice the user made in the drop-down would
+                // be ignored.  (A section that was only chosen by name is
+                // lost with the name, and the engine then asks the user to
+                // pick one.)
                 self.sync_target();
                 self.set_status("已粘贴文本到源文件框。", false);
             }
@@ -428,12 +447,18 @@ impl PatcherApp {
                 } else if self.history_open {
                     self.refresh_history();
                 }
+                let warn_note = if report.warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · ⚠ {} 条警告（见结果框上方）", report.warnings.len())
+                };
                 self.set_status(
                     format!(
-                        "已应用 {} / {} 个 hunk → 结果框（{}）{}",
+                        "已应用 {} / {} 个 hunk → 结果框（{}）{}{}",
                         report.hunks_applied,
                         report.hunks_total,
                         report.section,
+                        warn_note,
                         history_note
                     ),
                     !report.warnings.is_empty() || history_failed,
@@ -492,6 +517,7 @@ impl PatcherApp {
             Ok(Some(item)) => {
                 self.src.text = item.src_text;
                 self.src.path = item.entry.src_path.as_ref().map(PathBuf::from);
+                self.src_origin = self.src.path.clone();
                 self.patch.text = item.patch_text;
                 self.patch.path = item.entry.patch_path.as_ref().map(PathBuf::from);
                 self.focused_pane = PANE_SRC;
@@ -585,6 +611,7 @@ impl PatcherApp {
                     PANE_SRC => {
                         self.src.text.clear();
                         self.src.path = None;
+                        self.src_origin = None;
                         self.target_pinned = false;
                         self.sync_target();
                     }
@@ -644,6 +671,9 @@ impl PatcherApp {
                 scrollable_text_area(ui, src_scroll_id(), src_edit_id(), text, 10)
             };
             if state.changed {
+                // The text no longer is the file's content, but the source is
+                // still that file – so `src_origin` (the path the section
+                // lookup works with) has to survive the edit.
                 self.src.path = None;
                 self.focused_pane = PANE_SRC;
             }
@@ -663,17 +693,29 @@ impl PatcherApp {
                     ui.label("补丁内文件：");
                     let idx = self.target.min(self.sections.len() - 1);
                     let before = self.target;
+                    let mut picked = false;
                     egui::ComboBox::from_id_salt("target_file")
                         .selected_text(self.sections[idx].display_path())
                         .show_ui(ui, |ui| {
                             for (i, section) in self.sections.iter().enumerate() {
-                                ui.selectable_value(&mut self.target, i, section.display_path());
+                                let response =
+                                    ui.selectable_value(&mut self.target, i, section.display_path());
+                                if response.clicked() {
+                                    picked = true;
+                                }
                             }
                         });
-                    // The drop-down writes the new index straight into
-                    // `target`; a change means the user picked the section
-                    // by hand.
-                    self.on_combo_changed(before);
+                    // A click on an entry is an explicit choice – also when it
+                    // is the entry that was already selected: the index does
+                    // not change then, but the user did pick that section.
+                    if picked {
+                        self.on_section_picked();
+                    } else {
+                        // The drop-down writes the new index straight into
+                        // `target`; a change means the user picked the section
+                        // by hand.
+                        self.on_combo_changed(before);
+                    }
                 } else if let Some(err) = &self.section_error {
                     ui.label(
                         egui::RichText::new(format!("补丁解析失败：{err}"))
@@ -722,6 +764,22 @@ impl PatcherApp {
                 });
             });
             ui.add_space(2.0);
+            // The notes and warnings of the engine have to be visible: a
+            // patch section that belongs to another file, or a hunk that had
+            // to be placed by content instead of by line number, changes the
+            // result – silently.
+            for (text, is_warning) in &self.report {
+                let color = if *is_warning {
+                    egui::Color32::from_rgb(255, 170, 90)
+                } else {
+                    egui::Color32::GRAY
+                };
+                let marker = if *is_warning { "⚠" } else { "·" };
+                ui.label(egui::RichText::new(format!("{marker} {text}")).small().color(color));
+            }
+            if !self.report.is_empty() {
+                ui.separator();
+            }
             let mut buffer = ReadOnlyBuffer(self.result.clone());
             scrollable_text_area(
                 ui,
@@ -871,6 +929,7 @@ impl PatcherApp {
     fn load_example(&mut self) {
         self.src.text = "fn main() {\n    println!(\"hello\");\n}\n".to_string();
         self.src.path = None;
+        self.src_origin = None;
         self.patch.text = "--- a/demo.rs\n+++ b/demo.rs\n@@ -1,3 +1,4 @@\n fn main() {\n+    let name = \"world\";\n     println!(\"hello\");\n }\n".to_string();
         self.patch.path = None;
         self.reparse_patch();
@@ -1089,6 +1148,7 @@ impl eframe::App for PatcherApp {
                 if ui.button("清空全部").clicked() {
                     self.src.text.clear();
                     self.src.path = None;
+                    self.src_origin = None;
                     self.patch.text.clear();
                     self.patch.path = None;
                     self.result.clear();
@@ -1335,6 +1395,125 @@ mod section_tests {
             "an ambiguous patch must not pick a section on its own"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    // -- F9: the engine report must reach the user ------------------------
+
+    /// A warning of the engine must not vanish into a hidden field.
+    ///
+    /// The report was collected but never drawn, so a patch that was applied
+    /// with warnings looked exactly like a clean run.
+    #[test]
+    fn the_engine_warnings_reach_the_report_and_the_status() {
+        let dir = std::env::temp_dir().join("patcher_report_warnings");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = PatcherApp::new_state();
+        // The test must not write into the real history database.
+        app.history = Some(
+            history::HistoryStore::open_at(&dir.join("history.db")).expect("history store"),
+        );
+        // A single section that points at a file with another name.
+        app.patch.text = "--- a/one.txt\n+++ b/one.txt\n@@ -1,1 +1,1 @@\n-one\n+ONE\n".to_string();
+        app.reparse_patch();
+        let path = temp_source("patcher_report_warnings", "different.txt", "one\n");
+        app.load_file_into(PANE_SRC, &path);
+
+        app.apply();
+
+        assert_eq!(app.result, "ONE\n", "the patch must have been applied");
+        let warnings: Vec<&String> = app
+            .report
+            .iter()
+            .filter(|(_, is_warning)| *is_warning)
+            .map(|(text, _)| text)
+            .collect();
+        assert!(
+            warnings.iter().any(|w| w.contains("不同名")),
+            "the engine warning must be visible in the report: {warnings:?}"
+        );
+        assert!(
+            app.status.contains("警告"),
+            "the status line must point at the warnings: {}",
+            app.status
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // -- F10: the section shown must be the section applied ---------------
+
+    /// The section the drop-down shows must be the section that is applied.
+    ///
+    /// Editing the source text used to drop the path of the source file, so
+    /// the name-based lookup failed and the patcher refused to apply a
+    /// multi-file patch at all.
+    #[test]
+    fn an_edited_source_still_applies_the_shown_section() {
+        let dir = std::env::temp_dir().join("patcher_edited_source");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = PatcherApp::new_state();
+        app.history = Some(
+            history::HistoryStore::open_at(&dir.join("history.db")).expect("history store"),
+        );
+        app.patch.text = TWO_FILE_PATCH.to_string();
+        app.reparse_patch();
+        let path = temp_source("patcher_edited_source", "two.txt", "two\n");
+        app.load_file_into(PANE_SRC, &path);
+        assert_eq!(app.target, 1, "the section of the source file must win");
+
+        // The user types into the source box: the path of the *file* is
+        // dropped (the text no longer matches the file), but the source is
+        // still that file.
+        app.src.text.push_str("more\n");
+        app.src.path = None;
+        assert!(
+            app.src_origin.is_some(),
+            "the origin of the source must survive the edit"
+        );
+
+        app.apply();
+
+        assert!(
+            !app.status.contains("文件段落"),
+            "the patch must not be refused: {}",
+            app.status
+        );
+        assert_eq!(app.result, "TWO\nmore\n", "the shown section must be applied");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A paste must not release a section the user picked by hand.
+    ///
+    /// A pasted text has no file behind it, so the name-based lookup cannot
+    /// decide any more.  Releasing the hand-picked section there would leave
+    /// the drop-down showing a choice that is then ignored.
+    #[test]
+    fn a_hand_picked_section_survives_a_paste() {
+        let dir = std::env::temp_dir().join("patcher_pasted_source");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = PatcherApp::new_state();
+        app.history = Some(
+            history::HistoryStore::open_at(&dir.join("history.db")).expect("history store"),
+        );
+        app.patch.text = TWO_FILE_PATCH.to_string();
+        app.reparse_patch();
+
+        // The user picks the first section in the drop-down.
+        app.target = 0;
+        app.on_section_picked();
+        assert!(app.target_pinned);
+
+        // Then pastes the source text.
+        app.set_text_into(PANE_SRC, "one\n".to_string());
+
+        assert!(
+            app.target_pinned,
+            "a paste must not release the hand-picked section"
+        );
+        assert_eq!(app.target, 0, "the drop-down must keep showing the choice");
+
+        app.apply();
+
+        assert_eq!(app.result, "ONE\n", "the picked section must be applied");
     }
 }
 

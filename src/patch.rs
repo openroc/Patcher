@@ -1341,8 +1341,13 @@ pub fn apply_patch(
         // `new_start` is a line number in the *patched* file, while the hunk
         // was located in the *original* file; the difference is the number of
         // lines the previous hunks added or removed.
-        let expected_new = hunk.new_start as isize - 1 - delta;
-        if hunk.recounted.is_none() && expected_new >= 0 && found.position as isize != expected_new {
+        //
+        // `i128`, not `isize`: the line numbers come straight from the patch
+        // header and are not validated, so a hand-crafted header can carry a
+        // value that does not even fit into an `isize` – `as isize` would
+        // turn it into a negative number and the arithmetic would overflow.
+        let expected_new = hunk.new_start as i128 - 1 - delta as i128;
+        if hunk.recounted.is_none() && expected_new >= 0 && found.position as i128 != expected_new {
             report.warnings.push(format!(
                 "hunk #{} 实际位于第 {} 行，与补丁声明的新文件行号（第 {} 行）不符，已按内容定位。",
                 hunk_idx + 1,
@@ -1365,12 +1370,18 @@ pub fn apply_patch(
                 ));
             }
         } else if hunk.old_start > 0 && found.position + 1 != hunk.old_start {
+            // Signed: the patch may declare a *later* line than the content is
+            // really on (the source file lost lines in the meantime).  A
+            // `usize` subtraction would underflow in that case and panic.
+            // `i128`, not `isize`: the declared line number is not validated,
+            // so it can be bigger than an `isize` holds.
+            let line_delta = found.position as i128 + 1 - hunk.old_start as i128;
             report.warnings.push(format!(
                 "hunk #{} 在源文件中实际位于第 {} 行，补丁原本声明第 {} 行（相差 {} 行），已按内容定位。",
                 hunk_idx + 1,
                 found.position + 1,
                 hunk.old_start,
-                found.position + 1 - hunk.old_start
+                line_delta
             ));
         }
         // `\ No newline at end of file` after a *removed* line means that the
@@ -1982,5 +1993,63 @@ mod tests {
         let sections = parse_patch(patch).unwrap();
         assert_eq!(sections[0].display_path(), "sub/x.txt");
         assert_eq!(sections[1].display_path(), "other/x.txt");
+    }
+
+    // -- F8: the line offset must not underflow ---------------------------
+
+    /// A patch that declares a *later* line than the content is really on
+    /// (the source file lost lines in the meantime) must not underflow.
+    ///
+    /// The offset used to be computed with `usize` arithmetic, so it panicked
+    /// in the debug build and printed an absurd number in the release build.
+    #[test]
+    fn a_negative_line_offset_is_reported_as_a_signed_difference() {
+        let src = "a\nb\nc\n";
+        // The hunk claims line 10, but "b" is on line 2.
+        let patch = "--- a/sample.txt\n+++ b/sample.txt\n@@ -10,1 +10,1 @@\n-b\n+B\n";
+        let (out, report) = apply(src, patch).unwrap();
+        assert_eq!(out, "a\nB\nc\n");
+        let warning = report
+            .warnings
+            .iter()
+            .find(|w| w.contains("相差"))
+            .expect("the line offset must be reported");
+        assert!(
+            warning.contains("相差 -8 行"),
+            "the difference must be signed and correct: {warning}"
+        );
+        assert!(
+            !warning.contains("18446744073709551608"),
+            "the difference must not be an underflowed number: {warning}"
+        );
+    }
+
+    /// A line number in the patch header that does not even fit into an
+    /// `isize` must not overflow the arithmetic either.
+    ///
+    /// The header of a hunk is not validated, so it can carry any number a
+    /// hand-crafted patch puts there.
+    #[test]
+    fn a_line_number_beyond_the_range_of_an_isize_is_handled() {
+        let src = "a\nb\nc\n";
+        for (old_start, expected) in [
+            (9_223_372_036_854_775_808u64, "-9223372036854775806"), // 2^63
+            (u64::MAX, "-18446744073709551613"),
+        ] {
+            let patch = format!(
+                "--- a/sample.txt\n+++ b/sample.txt\n@@ -{old_start},1 +{old_start},1 @@\n-b\n+B\n"
+            );
+            let (out, report) = apply(src, &patch).unwrap();
+            assert_eq!(out, "a\nB\nc\n");
+            let warning = report
+                .warnings
+                .iter()
+                .find(|w| w.contains("相差"))
+                .unwrap_or_else(|| panic!("the line offset must be reported for {old_start}"));
+            assert!(
+                warning.contains(&format!("相差 {expected} 行")),
+                "the difference must be exact: {warning}"
+            );
+        }
     }
 }
