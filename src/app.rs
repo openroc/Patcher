@@ -117,6 +117,9 @@ pub struct PatcherApp {
     sections: Vec<FilePatch>,
     section_error: Option<String>,
     target: usize,
+    /// The user picked the file section by hand in the drop-down: that choice
+    /// wins over the name-based one until the source file changes.
+    target_pinned: bool,
 
     status: String,
     status_error: bool,
@@ -136,6 +139,14 @@ pub struct PatcherApp {
 impl PatcherApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_cjk_font(&cc.egui_ctx);
+        Self::new_state()
+    }
+
+    /// The initial state of the application, without any window.
+    ///
+    /// Kept apart from [`PatcherApp::new`] so that the tests can build an
+    /// application without an `eframe` creation context.
+    fn new_state() -> Self {
         Self {
             src: Pane::default(),
             patch: Pane::default(),
@@ -144,6 +155,7 @@ impl PatcherApp {
             sections: Vec::new(),
             section_error: None,
             target: 0,
+            target_pinned: false,
             status: "把源文件拖进「源文件」框，把 diff 补丁拖进「补丁」框，然后点「应用补丁」。".into(),
             status_error: false,
             report: Vec::new(),
@@ -177,6 +189,11 @@ impl PatcherApp {
                         self.src.text = text;
                         self.src.path = Some(path.to_path_buf());
                         self.focused_pane = PANE_SRC;
+                        // The source file decides which section of the patch
+                        // applies — no matter whether the source or the patch
+                        // was loaded first.
+                        self.target_pinned = false;
+                        self.sync_target();
                         self.set_status(
                             format!(
                                 "已载入源文件 {display}{}",
@@ -208,24 +225,89 @@ impl PatcherApp {
     fn reparse_patch(&mut self) {
         self.sections.clear();
         self.section_error = None;
+        // The patch changed, so the section list is new: a section the user
+        // had picked by hand does not necessarily mean the same thing any
+        // more.
+        self.target_pinned = false;
         if self.patch.text.trim().is_empty() {
+            self.target = 0;
             return;
         }
         match patch::parse_patch(&self.patch.text) {
             Ok(sections) => {
                 self.sections = sections;
-                let src_name = self
-                    .src
-                    .path
-                    .as_ref()
-                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()));
-                let picked = patch::choose_section(&self.sections, src_name.as_deref(), None);
-                self.target = match picked {
-                    Ok(i) => i,
-                    Err(_) => 0,
-                };
+                self.target = self.name_matched_section().unwrap_or(0);
             }
-            Err(e) => self.section_error = Some(e),
+            Err(e) => {
+                self.section_error = Some(e);
+                self.target = 0;
+            }
+        }
+    }
+
+    /// The full path of the source, if it was loaded from a file.
+    ///
+    /// The path is what tells two patch sections with the same file name
+    /// apart, so it is preferred over the plain file name whenever the
+    /// source came from disk.
+    fn src_path_str(&self) -> Option<String> {
+        self.src.path.as_ref().map(|p| p.display().to_string())
+    }
+
+    /// The section of the patch that belongs to the source file.
+    ///
+    /// Only a unique match counts: when several sections carry the same name
+    /// the choice stays with the user.  The match itself is path aware, so a
+    /// section for `sub/x.txt` wins over a plain `x.txt` when the source
+    /// lives in `sub`.
+    fn name_matched_section(&self) -> Option<usize> {
+        let hits = patch::matching_sections(&self.sections, self.src_path_str().as_deref());
+        if hits.len() == 1 {
+            Some(hits[0])
+        } else {
+            None
+        }
+    }
+
+    /// The user picked a file section in the drop-down by hand.
+    ///
+    /// Such a choice wins over the name-based one until the source file
+    /// changes or the patch is parsed again.
+    fn on_section_picked(&mut self) {
+        self.target_pinned = true;
+    }
+
+    /// The drop-down wrote a new section index into `target`.
+    ///
+    /// `before` is the index the drop-down showed before the click.  When it
+    /// changed, the user picked the section by hand.
+    fn on_combo_changed(&mut self, before: usize) {
+        if self.target != before {
+            self.on_section_picked();
+        }
+    }
+
+    /// Make the selected section follow the source file.
+    ///
+    /// Which section of a multi-file patch belongs to the loaded source file
+    /// must not depend on whether the source or the patch was loaded first, so
+    /// the selection is recomputed whenever the source file changes.  A
+    /// section the user picked by hand in the drop-down wins until then.
+    fn sync_target(&mut self) {
+        if self.sections.is_empty() {
+            self.target = 0;
+            self.target_pinned = false;
+            return;
+        }
+        if self.target >= self.sections.len() {
+            self.target = 0;
+            self.target_pinned = false;
+        }
+        if self.target_pinned {
+            return;
+        }
+        if let Some(i) = self.name_matched_section() {
+            self.target = i;
         }
     }
 
@@ -260,6 +342,10 @@ impl PatcherApp {
                 self.src.text = text;
                 self.src.path = None;
                 self.focused_pane = PANE_SRC;
+                // The source is no longer a known file, so the section chosen
+                // by hand stays in charge.
+                self.target_pinned = false;
+                self.sync_target();
                 self.set_status("已粘贴文本到源文件框。", false);
             }
             PANE_PATCH => {
@@ -283,20 +369,29 @@ impl PatcherApp {
             self.set_status("补丁是空的。", true);
             return;
         }
-        let src_name = self
-            .src
-            .path
-            .as_ref()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()));
+        let src_path = self.src_path_str();
+        // A section the user picked by hand wins.  Otherwise the section is
+        // looked up by path, so that a patch with several same-named
+        // sections cannot be applied to the wrong file by accident.
+        let target = if self.target_pinned {
+            Some(self.target)
+        } else {
+            None
+        };
         match patch::apply_patch(
             &self.src.text,
             &self.patch.text,
-            src_name.as_deref(),
-            Some(self.target),
+            src_path.as_deref(),
+            target,
         ) {
             Ok((text, report)) => {
                 self.result = text;
                 self.result_path = None;
+                // The lookup may have picked another section: keep the
+                // drop-down in sync with what was actually applied.
+                if !self.target_pinned {
+                    self.target = report.section_index;
+                }
                 for note in &report.notes {
                     self.report.push((note.clone(), false));
                 }
@@ -307,12 +402,22 @@ impl PatcherApp {
                 let mut history_note = String::new();
                 let mut history_failed = false;
                 let entry = history::NewEntry {
-                    src_path: self.src.path.as_ref().map(|p| p.display().to_string()),
+                    // A patch that creates a file does not use the loaded
+                    // source at all, so the record must not point at it.
+                    src_path: if report.creates_file {
+                        None
+                    } else {
+                        self.src.path.as_ref().map(|p| p.display().to_string())
+                    },
                     patch_path: self.patch.path.as_ref().map(|p| p.display().to_string()),
                     section: report.section.clone(),
                     hunks_applied: report.hunks_applied,
                     hunks_total: report.hunks_total,
-                    src_text: self.src.text.clone(),
+                    src_text: if report.creates_file {
+                        String::new()
+                    } else {
+                        self.src.text.clone()
+                    },
                     patch_text: self.patch.text.clone(),
                     result_text: self.result.clone(),
                 };
@@ -480,12 +585,16 @@ impl PatcherApp {
                     PANE_SRC => {
                         self.src.text.clear();
                         self.src.path = None;
+                        self.target_pinned = false;
+                        self.sync_target();
                     }
                     PANE_PATCH => {
                         self.patch.text.clear();
                         self.patch.path = None;
                         self.sections.clear();
                         self.section_error = None;
+                        self.target = 0;
+                        self.target_pinned = false;
                     }
                     _ => {}
                 }
@@ -553,13 +662,18 @@ impl PatcherApp {
                 if self.sections.len() > 1 {
                     ui.label("补丁内文件：");
                     let idx = self.target.min(self.sections.len() - 1);
+                    let before = self.target;
                     egui::ComboBox::from_id_salt("target_file")
-                        .selected_text(self.sections[idx].display_name())
+                        .selected_text(self.sections[idx].display_path())
                         .show_ui(ui, |ui| {
                             for (i, section) in self.sections.iter().enumerate() {
-                                ui.selectable_value(&mut self.target, i, section.display_name());
+                                ui.selectable_value(&mut self.target, i, section.display_path());
                             }
                         });
+                    // The drop-down writes the new index straight into
+                    // `target`; a change means the user picked the section
+                    // by hand.
+                    self.on_combo_changed(before);
                 } else if let Some(err) = &self.section_error {
                     ui.label(
                         egui::RichText::new(format!("补丁解析失败：{err}"))
@@ -981,6 +1095,8 @@ impl eframe::App for PatcherApp {
                     self.result_path = None;
                     self.sections.clear();
                     self.section_error = None;
+                    self.target = 0;
+                    self.target_pinned = false;
                     self.report.clear();
                     self.set_status("已清空。", false);
                 }
@@ -1043,6 +1159,182 @@ impl eframe::App for PatcherApp {
 
         // 历史记录是一个独立窗口，浮在主界面之上。
         self.draw_history_window(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod section_tests {
+    use super::*;
+
+    const TWO_FILE_PATCH: &str = "--- a/one.txt\n+++ b/one.txt\n@@ -1,1 +1,1 @@\n-one\n+ONE\n--- a/two.txt\n+++ b/two.txt\n@@ -1,1 +1,1 @@\n-two\n+TWO\n";
+
+    /// A source file in a temp directory.  The *file name* is what the patch
+    /// is matched against, so it has to be the name of the section.
+    fn temp_source(dir: &str, name: &str, content: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    /// The file section must follow the source file — no matter whether the
+    /// patch or the source file was loaded first.
+    #[test]
+    fn the_section_follows_the_source_file_whatever_the_load_order() {
+        // 1) the patch first, the source file second
+        let mut app = PatcherApp::new_state();
+        app.patch.text = TWO_FILE_PATCH.to_string();
+        app.reparse_patch();
+        assert_eq!(app.sections.len(), 2);
+        assert_eq!(app.target, 0, "without a source file the first section is used");
+
+        let path = temp_source("patcher_select_order", "two.txt", "two\n");
+        app.load_file_into(PANE_SRC, &path);
+        assert_eq!(app.target, 1, "the section of the source file must win");
+        let src_path = app.src_path_str();
+        let (out, _) = patch::apply_patch(
+            &app.src.text,
+            &app.patch.text,
+            src_path.as_deref(),
+            Some(app.target),
+        )
+        .unwrap();
+        assert_eq!(out, "TWO\n");
+        let _ = std::fs::remove_file(&path);
+
+        // 2) the source file first, the patch second
+        let mut app = PatcherApp::new_state();
+        let path = temp_source("patcher_select_order", "two.txt", "two\n");
+        app.load_file_into(PANE_SRC, &path);
+        app.patch.text = TWO_FILE_PATCH.to_string();
+        app.reparse_patch();
+        assert_eq!(app.target, 1);
+        let src_path = app.src_path_str();
+        let (out, _) = patch::apply_patch(
+            &app.src.text,
+            &app.patch.text,
+            src_path.as_deref(),
+            Some(app.target),
+        )
+        .unwrap();
+        assert_eq!(out, "TWO\n");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A section the user picked by hand must not be overridden by the
+    /// name-based choice.
+    #[test]
+    fn a_hand_picked_section_wins_over_the_name() {
+        let mut app = PatcherApp::new_state();
+        app.patch.text = TWO_FILE_PATCH.to_string();
+        app.reparse_patch();
+        let path = temp_source("patcher_select_hand", "two.txt", "two\n");
+        app.load_file_into(PANE_SRC, &path);
+        assert_eq!(app.target, 1);
+
+        // The user picks the first section in the drop-down.
+        app.target = 0;
+        app.target_pinned = true;
+        app.sync_target();
+        assert_eq!(app.target, 0, "a hand-picked section must not be overridden");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The drop-down itself must mark the choice as "made by hand".
+    ///
+    /// The widget writes the new index into `target` and then reports the
+    /// previous index; that report is what pins the choice.
+    #[test]
+    fn a_section_picked_in_the_drop_down_is_pinned() {
+        let mut app = PatcherApp::new_state();
+        app.patch.text = TWO_FILE_PATCH.to_string();
+        app.reparse_patch();
+        let path = temp_source("patcher_select_dropdown", "two.txt", "two\n");
+        app.load_file_into(PANE_SRC, &path);
+        assert_eq!(app.target, 1, "the section of the source file must win");
+        assert!(!app.target_pinned);
+
+        // The user opens the drop-down and picks the first section.
+        let before = app.target;
+        app.target = 0;
+        app.on_combo_changed(before);
+
+        assert!(app.target_pinned, "the pick must be remembered");
+        app.sync_target();
+        assert_eq!(app.target, 0, "the hand-picked section must survive the sync");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A new source file releases the pin: the section follows the file again.
+    #[test]
+    fn a_new_source_file_releases_the_pin() {
+        let mut app = PatcherApp::new_state();
+        app.patch.text = TWO_FILE_PATCH.to_string();
+        app.reparse_patch();
+
+        let one = temp_source("patcher_select_release", "one.txt", "one\n");
+        app.load_file_into(PANE_SRC, &one);
+        assert_eq!(app.target, 0);
+
+        // The user picks the other section by hand.
+        let before = app.target;
+        app.target = 1;
+        app.on_combo_changed(before);
+        assert!(app.target_pinned);
+
+        // Another source file arrives: the pin is released and the section
+        // follows the new file again.
+        let two = temp_source("patcher_select_release", "two.txt", "two\n");
+        app.load_file_into(PANE_SRC, &two);
+        assert!(!app.target_pinned, "a new source file releases the pin");
+        assert_eq!(app.target, 1, "the section must follow the new source file");
+
+        let _ = std::fs::remove_file(&one);
+        let _ = std::fs::remove_file(&two);
+    }
+
+    /// A patch with two sections that carry the same file name in different
+    /// directories.
+    const SAME_NAME_PATCH: &str = "--- a/sub/one.txt\n+++ b/sub/one.txt\n@@ -1,1 +1,1 @@\n-one\n+ONE\n--- a/other/one.txt\n+++ b/other/one.txt\n@@ -1,1 +1,1 @@\n-two\n+TWO\n";
+
+    /// The directory of the source file decides between the two sections.
+    #[test]
+    fn the_directory_of_the_source_file_decides_the_section() {
+        let mut app = PatcherApp::new_state();
+        app.patch.text = SAME_NAME_PATCH.to_string();
+        app.reparse_patch();
+        assert_eq!(app.sections.len(), 2);
+
+        // The source file sits in "other", so the second section belongs to
+        // it — even though both sections are called "one.txt".
+        let path = temp_source("patcher_select_path/other", "one.txt", "two\n");
+        app.load_file_into(PANE_SRC, &path);
+        assert_eq!(
+            app.name_matched_section(),
+            Some(1),
+            "the path of the source file must decide"
+        );
+        assert_eq!(app.target, 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// When the path does not tell the sections apart, the choice stays with
+    /// the user: no section is picked automatically.
+    #[test]
+    fn same_named_sections_stay_with_the_user() {
+        let mut app = PatcherApp::new_state();
+        app.patch.text = SAME_NAME_PATCH.to_string();
+        app.reparse_patch();
+
+        let path = temp_source("patcher_select_same_name", "one.txt", "two\n");
+        app.load_file_into(PANE_SRC, &path);
+        assert_eq!(
+            app.name_matched_section(),
+            None,
+            "an ambiguous patch must not pick a section on its own"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
 

@@ -51,10 +51,10 @@ fn main() -> eframe::Result<()> {
                 std::process::exit(1);
             }
         };
-        let name = src_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string());
-        match patch::apply_patch(&src, &diff, name.as_deref(), section) {
+        // The whole source path is passed on: it is what tells two patch
+        // sections with the same file name apart.
+        let src_path_str = src_path.to_string_lossy().to_string();
+        match patch::apply_patch(&src, &diff, Some(src_path_str.as_str()), section) {
             Ok((out, report)) => {
                 eprintln!("{report}");
                 print!("{out}");

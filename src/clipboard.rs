@@ -308,6 +308,10 @@ fn ansi_to_wide(bytes: &[u8]) -> String {
 }
 
 /// Read a NUL-terminated UTF-16 string out of a global memory handle.
+///
+/// The scan is bounded by the size of the global memory block: a payload
+/// that is not NUL-terminated must not make us walk past the end of the
+/// allocation.
 #[cfg(windows)]
 fn text_from_global(handle: *mut std::ffi::c_void) -> Option<String> {
     use sys::*;
@@ -317,15 +321,51 @@ fn text_from_global(handle: *mut std::ffi::c_void) -> Option<String> {
         if ptr.is_null() {
             return None;
         }
-        let mut len = 0usize;
-        let mut p = ptr as *const u16;
-        while *p != 0 {
-            len += 1;
-            p = p.add(1);
-        }
-        let slice = std::slice::from_raw_parts(ptr as *const u16, len);
-        let text = String::from_utf16_lossy(slice);
+        let units = GlobalSize(handle) / std::mem::size_of::<u16>();
+        let slice = std::slice::from_raw_parts(ptr as *const u16, units);
+        let len = scan_utf16_units(slice);
+        let text = String::from_utf16_lossy(&slice[..len]);
         GlobalUnlock(handle);
         Some(text)
+    }
+}
+
+/// Length of the UTF-16 text at the start of `slice`, up to the first NUL.
+///
+/// The whole slice is scanned at most once and never past its end, so a
+/// buffer without a terminator simply yields the full slice.
+fn scan_utf16_units(slice: &[u16]) -> usize {
+    slice
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(slice.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scan_utf16_units;
+
+    #[test]
+    fn scan_stops_at_the_first_nul() {
+        let data: Vec<u16> = "abc\0def\0".encode_utf16().collect();
+        assert_eq!(scan_utf16_units(&data), 3);
+    }
+
+    #[test]
+    fn scan_without_terminator_stops_at_the_end() {
+        let data: Vec<u16> = "abc".encode_utf16().collect();
+        assert_eq!(scan_utf16_units(&data), 3);
+    }
+
+    #[test]
+    fn scan_of_an_empty_slice_is_zero() {
+        assert_eq!(scan_utf16_units(&[]), 0);
+    }
+
+    #[test]
+    fn scan_keeps_surrogate_pairs_intact() {
+        let text = "\u{1F600}";
+        let data: Vec<u16> = text.encode_utf16().collect();
+        assert_eq!(scan_utf16_units(&data), data.len());
     }
 }

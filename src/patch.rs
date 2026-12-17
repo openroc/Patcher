@@ -31,6 +31,14 @@ pub struct Hunk {
     pub no_newline_old: bool,
     /// The new side of the hunk has no trailing newline.
     pub no_newline_new: bool,
+    /// The `\ No newline at end of file` marker followed a *context* line.
+    ///
+    /// `git` writes the marker after a context line when the last line of the
+    /// file is unchanged and has no trailing newline — then **both** sides lack
+    /// the newline.  The flag distinguishes that case from a marker that
+    /// followed a removed line (only the old side lacks the newline, and a
+    /// source that *does* end with a newline does not match the patch at all).
+    pub no_newline_context: bool,
     /// Set when the line counts in the hunk header did not match the body and
     /// were recomputed from the body (like `git apply --recount`).
     /// Holds the counts as they were declared in the header.
@@ -70,6 +78,10 @@ pub struct FilePatch {
     pub old_path: Option<String>,
     /// `None` when the section deletes a file.
     pub new_path: Option<String>,
+    /// The old side of the section is `/dev/null`: the section *creates* a
+    /// file.  This is different from a patch that has no `---` line at all
+    /// (which is malformed and must not be mistaken for a new file).
+    pub old_is_dev_null: bool,
     pub mode: FileMode,
     pub hunks: Vec<Hunk>,
 }
@@ -102,15 +114,115 @@ impl FilePatch {
         }
         names
     }
+
+    /// The paths of the section relative to the repository root, e.g.
+    /// `sub/x.txt` for `a/sub/x.txt`.
+    ///
+    /// Two sections of the same patch can carry the same file name in
+    /// different directories; these paths tell them apart.
+    pub fn relative_paths(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for p in [self.new_path.as_deref(), self.old_path.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let norm = p.replace('\\', "/");
+            let trimmed = strip_dir_prefix(&norm);
+            let trimmed = trimmed.strip_prefix("./").unwrap_or(trimmed);
+            if !trimmed.is_empty() && !out.iter().any(|x| x.as_str() == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
+
+    /// The path of the section relative to the repository root, e.g.
+    /// `sub/x.txt`.
+    pub fn relative_path(&self) -> Option<String> {
+        self.relative_paths().into_iter().next()
+    }
+
+    /// The label of the section: its path relative to the repository root.
+    ///
+    /// Unlike [`FilePatch::display_name`] this keeps the directories, so two
+    /// sections with the same file name stay distinguishable in the GUI.
+    pub fn display_path(&self) -> String {
+        self.relative_path().unwrap_or_else(|| self.display_name())
+    }
+}
+
+/// The file name of a path (its last component, whatever the separator).
+pub fn file_name_of(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    normalized
+        .rsplit('/')
+        .next()
+        .unwrap_or(normalized.as_str())
+        .to_string()
+}
+
+/// The sections of a patch that belong to the source file.
+///
+/// The source file is matched by path: the deepest path suffix a section
+/// shares with the source decides, so `a/sub/x.txt` and `b/other/x.txt` can
+/// be told apart.  When several sections share the same file name and the
+/// source path does not tell them apart, all of them are returned — the
+/// caller then has to let the user choose.
+pub fn matching_sections(sections: &[FilePatch], src_path: Option<&str>) -> Vec<usize> {
+    let Some(path) = src_path else {
+        return Vec::new();
+    };
+    let normalized = path.replace('\\', "/");
+    let parts: Vec<&str> = normalized
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if parts.is_empty() {
+        return Vec::new();
+    }
+
+    // Deepest suffix first: "sub/x.txt" before "x.txt".
+    for take in (1..=parts.len()).rev() {
+        let suffix = parts[parts.len() - take..].join("/");
+        let hits: Vec<usize> = sections
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.relative_paths()
+                    .iter()
+                    .any(|p| p.as_str() == suffix.as_str())
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if !hits.is_empty() {
+            // One hit → unambiguous.  More than one → these sections really
+            // share the same path, so the user has to choose.
+            return hits;
+        }
+    }
+
+    // No path matched: fall back to the file name alone.
+    let name = parts[parts.len() - 1];
+    sections
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.match_names().iter().any(|n| n == name))
+        .map(|(i, _)| i)
+        .collect()
 }
 
 #[derive(Debug, Clone)]
 pub struct ApplyReport {
     pub section: String,
+    /// The index of the section that was applied.
+    pub section_index: usize,
     pub hunks_applied: usize,
     pub hunks_total: usize,
     pub notes: Vec<String>,
     pub warnings: Vec<String>,
+    /// The patch creates a new file: the result is the content of that file
+    /// and the source file was left untouched.
+    pub creates_file: bool,
 }
 
 impl fmt::Display for ApplyReport {
@@ -186,6 +298,7 @@ pub fn parse_patch(text: &str) -> Result<Vec<FilePatch>, String> {
     }
     let mut sections: Vec<FilePatch> = Vec::new();
     let mut pending_old: Option<String> = None;
+    let mut pending_old_is_dev_null = false;
     let mut pending_mode = FileMode::Modify;
     let mut i = 0usize;
 
@@ -194,6 +307,7 @@ pub fn parse_patch(text: &str) -> Result<Vec<FilePatch>, String> {
 
         if let Some(rest) = line.strip_prefix("diff --git ") {
             pending_old = None;
+            pending_old_is_dev_null = false;
             pending_mode = FileMode::Modify;
             if let Some(p) = parse_git_header_paths(rest) {
                 pending_old = Some(p);
@@ -228,6 +342,7 @@ pub fn parse_patch(text: &str) -> Result<Vec<FilePatch>, String> {
 
         if let Some(rest) = line.strip_prefix("--- ") {
             let path = parse_header_path(rest);
+            pending_old_is_dev_null = path.as_deref() == Some("/dev/null");
             pending_old = path;
             i += 1;
             continue;
@@ -235,6 +350,8 @@ pub fn parse_patch(text: &str) -> Result<Vec<FilePatch>, String> {
 
         if let Some(rest) = line.strip_prefix("+++ ") {
             let new_path = parse_header_path(rest);
+            let old_is_dev_null = pending_old_is_dev_null;
+            pending_old_is_dev_null = false;
             let old_path = pending_old.take().filter(|p| p != "/dev/null");
             let mode = match pending_mode {
                 FileMode::New => FileMode::New,
@@ -246,6 +363,7 @@ pub fn parse_patch(text: &str) -> Result<Vec<FilePatch>, String> {
             let mut section = FilePatch {
                 old_path,
                 new_path,
+                old_is_dev_null,
                 mode,
                 hunks: Vec::new(),
             };
@@ -309,6 +427,7 @@ fn parse_hunk(lines: &[&str], start: usize) -> Result<(Hunk, usize), String> {
             end,
             no_newline_old,
             no_newline_new,
+            no_newline_context,
             ..
         } => {
             let hunk = Hunk {
@@ -320,13 +439,22 @@ fn parse_hunk(lines: &[&str], start: usize) -> Result<(Hunk, usize), String> {
                 lines: body,
                 no_newline_old,
                 no_newline_new,
+                no_newline_context,
                 recounted: None,
             };
             Ok((hunk, end))
         }
         BodyRead::TooLong => {
-            let (body, end, no_newline_old, no_newline_new, actual_old, actual_new) =
-                read_recounted(lines, start, header)?;
+            let recounted = read_recounted(lines, start, header)?;
+            let RecountedBody {
+                lines: body,
+                end,
+                no_newline_old,
+                no_newline_new,
+                no_newline_context,
+                actual_old,
+                actual_new,
+            } = recounted;
 
             // The body is longer than the header claims: every declared line
             // was consumed, so the real counts can only be larger.
@@ -345,6 +473,7 @@ fn parse_hunk(lines: &[&str], start: usize) -> Result<(Hunk, usize), String> {
                 lines: body,
                 no_newline_old,
                 no_newline_new,
+                no_newline_context,
                 recounted: Some(declared),
             };
             Ok((hunk, end))
@@ -354,8 +483,16 @@ fn parse_hunk(lines: &[&str], start: usize) -> Result<(Hunk, usize), String> {
             missing_new,
             stop,
         } => {
-            let (body, end, no_newline_old, no_newline_new, actual_old, actual_new) =
-                read_recounted(lines, start, header)?;
+            let recounted = read_recounted(lines, start, header)?;
+            let RecountedBody {
+                lines: body,
+                end,
+                no_newline_old,
+                no_newline_new,
+                no_newline_context,
+                actual_old,
+                actual_new,
+            } = recounted;
 
             // The body is shorter than the header claims.  Two very different
             // situations share this shape:
@@ -387,6 +524,7 @@ fn parse_hunk(lines: &[&str], start: usize) -> Result<(Hunk, usize), String> {
                 lines: body,
                 no_newline_old,
                 no_newline_new,
+                no_newline_context,
                 recounted: Some(declared),
             };
             Ok((hunk, end))
@@ -397,18 +535,33 @@ fn parse_hunk(lines: &[&str], start: usize) -> Result<(Hunk, usize), String> {
     }
 }
 
+/// A hunk body that was read in recount mode, with its real line counts.
+struct RecountedBody {
+    lines: Vec<HunkLine>,
+    /// Index of the first line after the body.
+    end: usize,
+    no_newline_old: bool,
+    no_newline_new: bool,
+    no_newline_context: bool,
+    /// The number of old-side lines the body really has.
+    actual_old: usize,
+    /// The number of new-side lines the body really has.
+    actual_new: usize,
+}
+
 /// Read a hunk body in recount mode and report the real line counts.
 fn read_recounted(
     lines: &[&str],
     start: usize,
     header: &str,
-) -> Result<(Vec<HunkLine>, usize, bool, bool, usize, usize), String> {
+) -> Result<RecountedBody, String> {
     match read_body(lines, start, 0, 0, true) {
         BodyRead::Read {
             lines: body,
             end,
             no_newline_old,
             no_newline_new,
+            no_newline_context,
             ..
         } => {
             let actual_old = body
@@ -419,14 +572,15 @@ fn read_recounted(
                 .iter()
                 .filter(|l| l.kind != HunkLineKind::Delete)
                 .count();
-            Ok((
-                body,
+            Ok(RecountedBody {
+                lines: body,
                 end,
                 no_newline_old,
                 no_newline_new,
+                no_newline_context,
                 actual_old,
                 actual_new,
-            ))
+            })
         }
         BodyRead::Malformed(l) => Err(format!(
             "无法解析补丁正文（hunk `{header}`）附近的行：{l:?}"
@@ -444,6 +598,12 @@ fn read_recounted(
 /// recounted hunk would be cut in half and lines would silently disappear.
 /// A real header is always followed by the next hunk header, another file
 /// header or git metadata — so that is what decides.
+///
+/// This question is only asked at a structural boundary: after a hunk whose
+/// line counts are already fulfilled, or while a recounted hunk is read (a
+/// recount has no counts to follow).  Inside a hunk whose counts are not
+/// fulfilled yet the pair belongs to the body — `git apply` counts the
+/// declared lines first and only then looks for the next file section.
 fn looks_like_file_header(lines: &[&str], i: usize) -> bool {
     let is_old = lines.get(i).is_some_and(|l| l.starts_with("--- "));
     let is_new = lines.get(i + 1).is_some_and(|l| l.starts_with("+++ "));
@@ -493,6 +653,7 @@ enum BodyRead {
         end: usize,
         no_newline_old: bool,
         no_newline_new: bool,
+        no_newline_context: bool,
     },
     /// The body holds more lines than the header declares.
     TooLong,
@@ -509,8 +670,11 @@ enum BodyRead {
 /// Read the body of a hunk starting at `start` (the header line).
 ///
 /// With `recount == false` the body must contain exactly `old_len` / `new_len`
-/// lines as declared in the header.  With `recount == true` the body is read
-/// until the next hunk or file header and the counts are derived from it.
+/// lines as declared in the header; the body ends the moment those counts are
+/// fulfilled, so a `--- / +++` pair inside the body is applied like any other
+/// deletion/addition — the same rule `git apply` uses.  With `recount == true`
+/// the body is read until the next hunk or file header and the counts are
+/// derived from it.
 fn read_body(
     lines: &[&str],
     start: usize,
@@ -523,6 +687,7 @@ fn read_body(
     let mut remaining_new = new_len;
     let mut no_newline_old = false;
     let mut no_newline_new = false;
+    let mut no_newline_context = false;
     let mut stop = Stop::Eof;
     let mut i = start + 1;
 
@@ -534,7 +699,20 @@ fn read_body(
             stop = Stop::Boundary;
             break;
         }
-        if looks_like_file_header(lines, i) {
+        // A `--- / +++` pair only ends the body when the body has already
+        // been read completely.  `git apply` counts the lines the hunk
+        // header declares first: a path pair that belongs to the body is
+        // applied like any other deletion/addition, and the next file
+        // section is recognised only *after* the hunk is complete.  In
+        // recount mode there is no count to follow, so the pair is treated
+        // as a boundary there.
+        //
+        // This is a deliberate difference from `git apply --recount`: git
+        // swallows the pair as body text there too and then refuses the
+        // whole patch, while patcher keeps the boundary and applies the
+        // first file of a multi-file `diff -u` patch.  The difference is
+        // recorded in `vtest/crosscheck-fixes.py` as a known difference.
+        if recount && looks_like_file_header(lines, i) {
             stop = Stop::Boundary;
             break;
         }
@@ -546,11 +724,7 @@ fn read_body(
 
         if l.starts_with('\\') {
             // "\ No newline at end of file"
-            match body.last().map(|b| b.kind) {
-                Some(HunkLineKind::Delete) => no_newline_old = true,
-                Some(HunkLineKind::Add) => no_newline_new = true,
-                _ => {}
-            }
+            note_no_newline(&body, &mut no_newline_old, &mut no_newline_new, &mut no_newline_context);
             i += 1;
             continue;
         }
@@ -602,11 +776,7 @@ fn read_body(
     // body (only reachable in strict mode, where the marker is not consumed
     // inside the loop).
     if !recount && i < lines.len() && lines[i].starts_with('\\') {
-        match body.last().map(|b| b.kind) {
-            Some(HunkLineKind::Delete) => no_newline_old = true,
-            Some(HunkLineKind::Add) => no_newline_new = true,
-            _ => {}
-        }
+        note_no_newline(&body, &mut no_newline_old, &mut no_newline_new, &mut no_newline_context);
         i += 1;
     }
 
@@ -637,6 +807,35 @@ fn read_body(
         end: i,
         no_newline_old,
         no_newline_new,
+        no_newline_context,
+    }
+}
+
+/// Apply a `\ No newline at end of file` marker to the flags.
+///
+/// `git` decides which side of the file lacks the trailing newline by looking
+/// at the line the marker follows:
+///
+///  * a removed line  → only the *old* side has no trailing newline,
+///  * an added line    → only the *new* side has no trailing newline,
+///  * a context line   → *both* sides have no trailing newline.
+///
+/// A marker that follows nothing (a malformed patch) changes nothing.
+fn note_no_newline(
+    body: &[HunkLine],
+    no_newline_old: &mut bool,
+    no_newline_new: &mut bool,
+    no_newline_context: &mut bool,
+) {
+    match body.last().map(|b| b.kind) {
+        Some(HunkLineKind::Delete) => *no_newline_old = true,
+        Some(HunkLineKind::Add) => *no_newline_new = true,
+        Some(HunkLineKind::Context) => {
+            *no_newline_old = true;
+            *no_newline_new = true;
+            *no_newline_context = true;
+        }
+        None => {}
     }
 }
 
@@ -988,43 +1187,68 @@ fn locate_error_message(
 
 /// Apply a unified diff to `src_text`.
 ///
-/// * `src_name` – file name of the source, used to pick the matching section.
+/// * `src_path` – path of the source file.  It is used to pick the matching
+///   section: the file name decides, and the directory is used to tell
+///   sections with the same file name apart.
 /// * `target` – explicit section index chosen by the user, if any.
 pub fn apply_patch(
     src_text: &str,
     patch_text: &str,
-    src_name: Option<&str>,
+    src_path: Option<&str>,
     target: Option<usize>,
 ) -> Result<(String, ApplyReport), String> {
     let sections = parse_patch(patch_text)?;
-    let index = choose_section(&sections, src_name, target)?;
+    let index = choose_section(&sections, src_path, target)?;
     let section = &sections[index];
 
     let mut report = ApplyReport {
         section: section.display_name(),
+        section_index: index,
         hunks_applied: 0,
         hunks_total: section.hunks.len(),
         notes: Vec::new(),
         warnings: Vec::new(),
+        // A section creates a file when git said so (`new file mode`) or when
+        // its old side is `/dev/null`.  A patch that has no `---` line at all
+        // is malformed and is *not* treated as a new file.
+        creates_file: section.mode == FileMode::New || section.old_is_dev_null,
     };
 
-    if section.mode == FileMode::Delete && section.new_path.is_none() {
+    // `+++ /dev/null` means the file is deleted — the result is empty.  The
+    // same goes for a section git marked as "deleted file mode".
+    if section.new_path.is_none() {
         report.notes.push("该段落表示删除文件，结果为空。".into());
         return Ok((String::new(), report));
     }
 
-    // Warn when the section clearly belongs to another file.
-    if let Some(name) = src_name {
+    // A new-file section has no old side (`--- /dev/null`).  Splicing it
+    // into an existing file would insert the new file's content into that
+    // file, so the patch is applied to an *empty* source instead: the result
+    // is the content of the new file and the loaded source stays untouched.
+    let creates_file = report.creates_file;
+
+    if creates_file {
+        report.notes.push(format!(
+            "该补丁段落用于新建文件 {}：结果按新文件内容生成，源文件未被修改。",
+            section.display_name()
+        ));
+    } else if let Some(path) = src_path {
+        // Warn when the section clearly belongs to another file.
         let names = section.match_names();
-        if !names.is_empty() && !names.iter().any(|n| n == name) {
+        let src_name = file_name_of(path);
+        if !names.is_empty() && !names.contains(&src_name) {
             report.warnings.push(format!(
-                "补丁段落指向 {}，与源文件 {name} 不同名，仍按内容匹配应用。",
-                section.display_name()
+                "补丁段落指向 {}，与源文件 {src_name} 不同名，仍按内容匹配应用。",
+                section.display_path()
             ));
         }
     }
 
-    let src_lines = split_lines(src_text);
+    let src_lines = if creates_file {
+        Vec::new()
+    } else {
+        split_lines(src_text)
+    };
     let eol = dominant_eol(&src_lines);
 
     let mut out: Vec<Line> = Vec::new();
@@ -1034,7 +1258,14 @@ pub fn apply_patch(
 
     for (hunk_idx, hunk) in section.hunks.iter().enumerate() {
         let block = hunk.old_block();
-        let expected = hunk.old_start.saturating_sub(1);
+        // A pure insertion (`@@ -N,0`) adds its lines *after* line N, i.e. at
+        // the 0-based index N.  Every other hunk starts *at* its line, i.e. at
+        // the 0-based index N-1.
+        let expected = if block.is_empty() {
+            hunk.old_start
+        } else {
+            hunk.old_start.saturating_sub(1)
+        };
 
         if expected < previous_end {
             report.warnings.push(format!(
@@ -1122,7 +1353,18 @@ pub fn apply_patch(
         // The line number the patch expects the hunk to start at in the
         // *original* file.  When it differs, the source file has a different
         // history than the one the patch was generated from.
-        if hunk.old_start > 0 && found.position + 1 != hunk.old_start {
+        if block.is_empty() {
+            // A pure insertion has no line of its own: it belongs after line
+            // `old_start`, so only the insertion point can be off.
+            if found.position != hunk.old_start {
+                report.warnings.push(format!(
+                    "hunk #{} 是纯插入，补丁声明插在第 {} 行之后，实际插在第 {} 行之后。",
+                    hunk_idx + 1,
+                    hunk.old_start,
+                    found.position
+                ));
+            }
+        } else if hunk.old_start > 0 && found.position + 1 != hunk.old_start {
             report.warnings.push(format!(
                 "hunk #{} 在源文件中实际位于第 {} 行，补丁原本声明第 {} 行（相差 {} 行），已按内容定位。",
                 hunk_idx + 1,
@@ -1131,16 +1373,35 @@ pub fn apply_patch(
                 found.position + 1 - hunk.old_start
             ));
         }
+        // `\ No newline at end of file` after a *removed* line means that the
+        // file the patch was made from ended without a newline.  A source that
+        // does end with a newline is a different file, and `git apply` refuses
+        // the patch in that case — so the patcher refuses it as well.
+        //
+        // The marker after a *context* line means something different: there
+        // both sides simply have no trailing newline, and `git` applies the
+        // patch even when the source ends with a newline (the newline is then
+        // dropped from the result).
         if hunk.no_newline_old {
             let last = found.position + block.len().saturating_sub(1);
-            if let Some(line) = src_lines.get(last) {
-                if !line.eol.is_empty() {
-                    report.warnings.push(format!(
-                        "hunk #{} 声明旧文件末尾没有换行，但源文件第 {} 行有换行符。",
-                        hunk_idx + 1,
-                        last + 1
-                    ));
+            let source_has_newline = src_lines
+                .get(last)
+                .is_some_and(|line| !line.eol.is_empty());
+            let at_end_of_file = found.position + block.len() >= src_lines.len();
+            if hunk.no_newline_context {
+                if source_has_newline {
+                    report.notes.push(
+                        "补丁声明文件末尾没有换行（标记跟在 context 行后），结果已按此去掉末尾的换行符。"
+                            .to_string(),
+                    );
                 }
+            } else if source_has_newline && at_end_of_file {
+                return Err(format!(
+                    "hunk #{} 声明源文件末尾没有换行，但源文件第 {} 行有换行符，\
+                     补丁与源文件不是同一份内容（`git apply` 也会拒绝该补丁）。",
+                    hunk_idx + 1,
+                    last + 1
+                ));
             }
         }
         if !hunk.heading.is_empty() {
@@ -1199,23 +1460,23 @@ pub fn apply_patch(
                 hunk.new_len
             ));
         }
-        cursor = found.position + block.len();
+        // "\ No newline at end of file" on the new side means the result must
+        // not end with a line break.  The marker states that the file ends at
+        // this hunk, so it is only honoured when the hunk really reaches the
+        // end of the source file.
+        if let Some(line) = out.last_mut()
+            && hunk.no_newline_new
+            && produced > 0
+            && found.position + block.len() >= src_lines.len()
+        {
+            line.eol.clear();
+        }        cursor = found.position + block.len();
         previous_end = cursor;
         delta += hunk.new_len as isize - hunk.old_len as isize;
         report.hunks_applied += 1;
     }
 
     out.extend_from_slice(&src_lines[cursor..]);
-
-    // "\ No newline at end of file" on the new side means the result must not
-    // end with a line break.
-    if let Some(last) = section.hunks.last() {
-        if last.no_newline_new {
-            if let Some(line) = out.last_mut() {
-                line.eol.clear();
-            }
-        }
-    }
 
     // Normalise terminators: only the very last line may lack one.
     let mut text = String::new();
@@ -1232,9 +1493,13 @@ pub fn apply_patch(
 }
 
 /// Pick the file section a patch should be applied to.
+///
+/// * `src_path` – path of the source file; its file name and its directory
+///   are used to find the section that belongs to it.
+/// * `target` – section index the user picked by hand, if any.
 pub fn choose_section(
     sections: &[FilePatch],
-    src_name: Option<&str>,
+    src_path: Option<&str>,
     target: Option<usize>,
 ) -> Result<usize, String> {
     if let Some(t) = target {
@@ -1245,16 +1510,17 @@ pub fn choose_section(
     if sections.len() == 1 {
         return Ok(0);
     }
-    if let Some(name) = src_name {
-        let mut hits: Vec<usize> = Vec::new();
-        for (i, s) in sections.iter().enumerate() {
-            if s.match_names().iter().any(|n| n == name) {
-                hits.push(i);
-            }
-        }
-        if hits.len() == 1 {
-            return Ok(hits[0]);
-        }
+    let hits = matching_sections(sections, src_path);
+    if hits.len() == 1 {
+        return Ok(hits[0]);
+    }
+    if hits.len() > 1 {
+        let names: Vec<String> = hits.iter().map(|i| sections[*i].display_path()).collect();
+        return Err(format!(
+            "补丁中有 {} 个段落与源文件同名（{}），请在上方选择要应用的文件段落。",
+            hits.len(),
+            names.join("、")
+        ));
     }
     Err(format!(
         "补丁包含 {} 个文件段落，请在上方选择要应用的文件段落。",
@@ -1491,5 +1757,230 @@ mod tests {
             err.contains("补丁是基于该文件的另一个版本生成的"),
             "unexpected error: {err}"
         );
+    }
+
+    // -- F1: pure insertion hunks -----------------------------------------
+
+    /// A pure insertion hunk (`@@ -N,0`) adds its lines *after* line N.
+    ///
+    /// The expected position is the 0-based index N, not N-1: a hunk that
+    /// says "insert after line 2" must not land between line 1 and 2.
+    #[test]
+    fn pure_insertion_lands_after_the_declared_line() {
+        let src = "a\nb\nc\nd\n";
+        let patch = "--- a/sample.txt\n+++ b/sample.txt\n@@ -2,0 +3 @@ b\n+X\n";
+        let (out, report) = apply(src, patch).unwrap();
+        assert_eq!(out, "a\nb\nX\nc\nd\n");
+        assert_eq!(report.hunks_applied, 1);
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|w| w.contains("纯插入")),
+            "the insertion point matches the patch: {report:?}"
+        );
+    }
+
+    #[test]
+    fn pure_insertion_at_the_start_of_the_file() {
+        let src = "a\nb\n";
+        let patch = "--- a/sample.txt\n+++ b/sample.txt\n@@ -0,0 +1 @@\n+X\n";
+        let (out, _) = apply(src, patch).unwrap();
+        assert_eq!(out, "X\na\nb\n");
+    }
+
+    #[test]
+    fn pure_insertion_at_the_end_of_the_file() {
+        let src = "a\nb\n";
+        let patch = "--- a/sample.txt\n+++ b/sample.txt\n@@ -2,0 +3 @@\n+X\n";
+        let (out, _) = apply(src, patch).unwrap();
+        assert_eq!(out, "a\nb\nX\n");
+    }
+
+    /// A pure insertion into an empty file lands at the only possible place.
+    #[test]
+    fn pure_insertion_into_an_empty_file() {
+        let patch = "--- a/sample.txt\n+++ b/sample.txt\n@@ -0,0 +1 @@\n+X\n";
+        let (out, _) = apply("", patch).unwrap();
+        assert_eq!(out, "X\n");
+    }
+
+    /// A patch without any `---` line is malformed and must not be treated as
+    /// a new-file section.
+    #[test]
+    fn a_patch_without_an_old_side_is_not_a_new_file() {
+        let patch = "+++ b/sample.txt\n@@ -1,1 +1,1 @@\n-alpha\n+ALPHA\n";
+        let sections = parse_patch(patch).unwrap();
+        assert_eq!(sections.len(), 1);
+        assert!(!sections[0].old_is_dev_null);
+        let (out, report) = apply("alpha\n", patch).unwrap();
+        assert_eq!(out, "ALPHA\n");
+        assert!(!report.creates_file);
+    }
+
+    // -- F2: a path pair inside a hunk body --------------------------------
+
+    /// A `--- / +++` pair inside a hunk body is body content.
+    ///
+    /// `git apply` counts the lines the hunk header declares first and only
+    /// then looks for the next file section, so the pair is applied like any
+    /// other deletion/addition.  Treating it as a file header would empty the
+    /// hunk and hang the following hunks on a file that does not exist.
+    ///
+    /// The expectation is the result of the real `git apply --unidiff-zero`:
+    /// `alpha\n++ b/x.txt\nomega\nbeta\ngamma\nDELTA\n`.
+    #[test]
+    fn a_path_pair_inside_the_body_is_not_a_file_header() {
+        let src = "alpha\n-- a/x.txt\nomega\nbeta\ngamma\ndelta\n";
+        let patch = "diff --git a/sample.txt b/sample.txt\nindex 1111111..2222222 100644\n--- a/sample.txt\n+++ b/sample.txt\n@@ -2 +2 @@ alpha\n--- a/x.txt\n+++ b/x.txt\n@@ -6 +6 @@ gamma\n-delta\n+DELTA\n";
+        let sections = parse_patch(patch).unwrap();
+        assert_eq!(sections.len(), 1, "the path pair must not start a section");
+        assert_eq!(sections[0].hunks.len(), 2, "both hunks belong to one file");
+
+        let (out, _) = apply(src, patch).unwrap();
+        assert_eq!(out, "alpha\n++ b/x.txt\nomega\nbeta\ngamma\nDELTA\n");
+    }
+
+    /// The same pair, but at the end of the body: it is still content.
+    #[test]
+    fn a_path_pair_at_the_end_of_the_body_is_not_a_file_header() {
+        let src = "alpha\n-- a/x.txt\nbravo\n";
+        let patch = "--- a/sample.txt\n+++ b/sample.txt\n@@ -1,2 +1,2 @@\n alpha\n--- a/x.txt\n+++ b/x.txt\n";
+        let sections = parse_patch(patch).unwrap();
+        assert_eq!(sections.len(), 1);
+        let (out, _) = apply(src, patch).unwrap();
+        assert_eq!(out, "alpha\n++ b/x.txt\nbravo\n");
+    }
+
+    // -- F3: a section that creates a file ---------------------------------
+
+    /// A new-file section must not splice the new content into the source.
+    ///
+    /// `git apply` creates the file and leaves the existing one alone, so the
+    /// result of the section is the content of the new file.
+    #[test]
+    fn a_new_file_section_does_not_pollute_the_source() {
+        let src = "existing\n";
+        let patch = "diff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,2 @@\n+hello\n+world\n";
+        let (out, report) = apply(src, patch).unwrap();
+        assert_eq!(out, "hello\nworld\n");
+        assert!(report.creates_file);
+        assert!(
+            report.notes.iter().any(|n| n.contains("新建文件")),
+            "expected a note about the new file: {report:?}"
+        );
+    }
+
+    /// A new-file section of a multi-file patch behaves the same way.
+    #[test]
+    fn a_new_file_section_in_a_multi_file_patch_does_not_pollute_the_source() {
+        let src = "existing\n";
+        let patch = "--- a/one.txt\n+++ b/one.txt\n@@ -1,1 +1,1 @@\n-one\n+ONE\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+new\n";
+        let sections = parse_patch(patch).unwrap();
+        assert_eq!(sections.len(), 2);
+        let (out, report) = apply_patch(src, patch, Some("one.txt"), Some(1)).unwrap();
+        assert_eq!(out, "new\n");
+        assert!(report.creates_file);
+    }
+
+    // -- F5: "\ No newline at end of file" ---------------------------------
+
+    /// A marker after a *context* line means that **neither** side ends with
+    /// a newline.
+    ///
+    /// `git apply` accepts such a patch even when the source file does end
+    /// with a newline: the newline is simply dropped from the result.
+    #[test]
+    fn a_no_newline_marker_after_a_context_line_drops_the_trailing_newline() {
+        let src = "x\ny\n";
+        let patch = "--- a/sample.txt\n+++ b/sample.txt\n@@ -1,2 +1,2 @@\n-x\n+X\n y\n\\ No newline at end of file\n";
+        let (out, report) = apply(src, patch).unwrap();
+        assert_eq!(out, "X\ny", "the result must not end with a newline");
+        assert!(
+            report.notes.iter().any(|n| n.contains("没有换行")),
+            "expected a note about the missing newline: {report:?}"
+        );
+    }
+
+    /// A marker after a *removed* line means that only the old side has no
+    /// trailing newline.
+    ///
+    /// A source file whose last line *does* end with a newline is a different
+    /// file, and `git apply` refuses the patch — so the patcher refuses it
+    /// too instead of applying it silently.
+    #[test]
+    fn a_no_newline_marker_after_a_removed_line_rejects_a_source_with_a_newline() {
+        let src = "x\ny\n";
+        let patch = "--- a/sample.txt\n+++ b/sample.txt\n@@ -1,2 +1,1 @@\n x\n-y\n\\ No newline at end of file\n";
+        let err = apply(src, patch).unwrap_err();
+        assert!(
+            err.contains("git apply"),
+            "the error must name git as well: {err}"
+        );
+    }
+
+    /// The same patch applies when the source file really ends without a
+    /// newline.
+    #[test]
+    fn a_no_newline_marker_after_a_removed_line_accepts_a_source_without_a_newline() {
+        let src = "x\ny";
+        let patch = "--- a/sample.txt\n+++ b/sample.txt\n@@ -1,2 +1,1 @@\n x\n-y\n\\ No newline at end of file\n";
+        let (out, _) = apply(src, patch).unwrap();
+        assert_eq!(out, "x\n");
+    }
+
+    // -- F7: path aware section matching ----------------------------------
+
+    /// Two sections with the same file name in different directories are told
+    /// apart by the path of the source file: the deepest shared suffix wins.
+    #[test]
+    fn the_deepest_path_suffix_decides_the_section() {
+        let patch = "--- a/sub/x.txt\n+++ b/sub/x.txt\n@@ -1,1 +1,1 @@\n-one\n+ONE\n--- a/other/x.txt\n+++ b/other/x.txt\n@@ -1,1 +1,1 @@\n-two\n+TWO\n";
+        let sections = parse_patch(patch).unwrap();
+        assert_eq!(sections.len(), 2);
+        assert_eq!(
+            matching_sections(&sections, Some("C:/work/sub/x.txt")),
+            vec![0]
+        );
+        assert_eq!(
+            matching_sections(&sections, Some("C:/work/other/x.txt")),
+            vec![1]
+        );
+    }
+
+    /// When the path of the source file does not tell the sections apart, all
+    /// of them are reported — the user has to choose.
+    #[test]
+    fn same_named_sections_in_different_directories_stay_with_the_user() {
+        let patch = "--- a/sub/x.txt\n+++ b/sub/x.txt\n@@ -1,1 +1,1 @@\n-one\n+ONE\n--- a/other/x.txt\n+++ b/other/x.txt\n@@ -1,1 +1,1 @@\n-two\n+TWO\n";
+        let sections = parse_patch(patch).unwrap();
+        let hits = matching_sections(&sections, Some("D:/downloads/x.txt"));
+        assert_eq!(hits.len(), 2, "both sections share the file name");
+        let err = choose_section(&sections, Some("D:/downloads/x.txt"), None).unwrap_err();
+        assert!(
+            err.contains("sub/x.txt") && err.contains("other/x.txt"),
+            "the error must name the candidate sections: {err}"
+        );
+    }
+
+    /// A multi-file patch is applied to the section that belongs to the path
+    /// of the source file.
+    #[test]
+    fn a_multi_file_patch_is_applied_to_the_section_of_the_source_path() {
+        let src = "two\n";
+        let patch = "--- a/sub/one.txt\n+++ b/sub/one.txt\n@@ -1,1 +1,1 @@\n-one\n+ONE\n--- a/other/two.txt\n+++ b/other/two.txt\n@@ -1,1 +1,1 @@\n-two\n+TWO\n";
+        let (out, report) = apply_patch(src, patch, Some("C:/work/other/two.txt"), None).unwrap();
+        assert_eq!(out, "TWO\n");
+        assert_eq!(report.section_index, 1);
+    }
+
+    /// The drop-down label keeps the directories, so two sections with the
+    /// same file name stay distinguishable.
+    #[test]
+    fn the_section_label_keeps_the_directories() {
+        let patch = "--- a/sub/x.txt\n+++ b/sub/x.txt\n@@ -1,1 +1,1 @@\n-one\n+ONE\n--- a/other/x.txt\n+++ b/other/x.txt\n@@ -1,1 +1,1 @@\n-two\n+TWO\n";
+        let sections = parse_patch(patch).unwrap();
+        assert_eq!(sections[0].display_path(), "sub/x.txt");
+        assert_eq!(sections[1].display_path(), "other/x.txt");
     }
 }
